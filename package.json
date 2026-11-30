@@ -1,7 +1,7 @@
 {
   "name": "ba2-toolkit",
   "version": "0.1.0",
-  "description": "Bethesda BA2 (BTDX) archive reader, inspector and extractor",
+  "description": "Bethesda BA2 (BTDX) archive reader, writer, inspector and extractor",
   "keywords": [
     "ba2",
     "btdx",
@@ -12,7 +12,7 @@
     "archive",
     "dds"
   ],
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "type": "module",
   "engines": {
     "node": ">=20.11"

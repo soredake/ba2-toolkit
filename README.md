@@ -37,6 +37,10 @@ version 8, not version 1 — which is why the header version is handled explicit
   wrapper.
 - Decodes Starfield v3 LZ4 **blocks** (the raw block format, not LZ4 frames) itself, and
   encodes them when creating v3 archives.
+- Writes archives through a temporary file and renames on success, so a failed create
+  never truncates an existing archive; payloads are compressed and written one entry at
+  a time. `createArchive` refuses to silently drop non-DDS files from a `DX10` archive
+  unless `skipNonDds` is set.
 - Rebuilds complete `.dds` files for `DX10` texture archives, including BC5/BC6H/BC7
   through a proper `DDS_HEADER_DXT10`, so the output opens in any modern DDS reader.
 - No runtime dependencies. `typescript` and `@types/node` are dev-only.
@@ -78,7 +82,7 @@ node dist/cli.js create starfield.ba2 ./assets --version 3 --compression lz4
 | `ba2 info <archive...>` | `--json` |
 | `ba2 list <archive...>` | `--filter <glob>`, `--json`, `--limit <n>` |
 | `ba2 extract <archive...>` | `--out <dir>`, `--filter <glob>`, `--threads <n>`, `--flat`, `--force`, `--dry-run` |
-| `ba2 create <archive> <dir>` | `--format <GNRL\|DX10>`, `--compression <zlib\|none\|lz4>`, `--version <1\|2\|3\|7\|8>`, `--max-chunks <n>`, `--chunk-size <n>`, `--nostrings` |
+| `ba2 create <archive> <dir>` | `--format <GNRL\|DX10>`, `--compression <zlib\|none\|lz4>`, `--version <1\|2\|3\|7\|8>`, `--max-chunks <n>`, `--chunk-size <n>`, `--nostrings`, `--skip-non-dds` |
 
 `*` in `--filter` matches across directory separators, and matching is
 case-insensitive, so `--filter "*.dds"` selects every texture.
@@ -163,7 +167,9 @@ though the install in this repository is the Creation Kit only (its `Data` folde
   writer enforces that instead of emitting an archive no game can read.
 - Xbox One tiled textures (`tile mode != 8`) keep their raw layout; they are reported
   but cannot be written as usable DDS files.
-- BA2 filename hashes are not needed for extraction and are only exposed as metadata.
+- BA2 filename and directory hashes use the same CRC32 table as Bethesda's
+  `Archive2`, over the lowercased file name without its extension and the
+  lowercased directory, so archives created here resolve by hash in game.
 
 ## Performance
 
@@ -246,6 +252,8 @@ cross-checking this implementation:
 - Batch BA2 Unpacker source — <https://github.com/kazum1kun/ba2-batch-unpack>
 - BSA Browser (with .BA2 support) — <https://www.nexusmods.com/skyrimspecialedition/mods/1756>
 - BSA Browser source — <https://github.com/AlexxEG/BSA_Browser>
+- bethesda-structs — <https://bethesda-structs.readthedocs.io/en/latest/>
+- bethesda-structs source — <https://github.com/stephen-bunn/bethesda-structs>
 - LZ4 block format specification —
   <https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md>
 - lz4js (independent LZ4 implementation used for conformance testing) —
@@ -253,3 +261,10 @@ cross-checking this implementation:
 
 The Python tools only drive BSA Browser's `bsab.exe`; the format details and the
 byte-for-byte payload checks came from BSA Browser's `Sharp.BSA.BA2` library.
+
+## License
+
+`ba2-toolkit` is licensed under the [GNU General Public License v3.0 or
+later](https://www.gnu.org/licenses/gpl-3.0).
+
+See [LICENSE](LICENSE).
