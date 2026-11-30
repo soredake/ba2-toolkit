@@ -11,10 +11,12 @@ import {
   Ba2Writer,
   compileFilter,
   entryCompression,
+  entryUnpackedSize,
   extractArchive,
   mipChainSize,
   mipLevelSize,
   buildDdsHeader,
+  ba2PathHashes,
 } from '../dist/index.js';
 
 const FIXTURE_DIR = path.join(import.meta.dirname, 'fixtures');
@@ -130,6 +132,147 @@ test('create: GNRL archive with no compression', async () => {
   }
 });
 
+test('create: name and directory hashes match Bethesda Archive2', async () => {
+  const cases = [
+    ['Interface/Panel.swf', 0x648f2412, 0xd2fdf873],
+    ['materials/Steel.bgsm', 0x48bd168e, 0x7d1e021b],
+    ['textures/wall_d.dds', 0xf5b4fda1, 0xc0a5667f],
+    ['scripts/config.txt', 0x65488edf, 0x40724840],
+    ['root.txt', 0x37b02647, 0x00000000],
+  ];
+  for (const [file, nameHash, dirHash] of cases) {
+    assert.deepEqual(ba2PathHashes(file), { nameHash, dirHash }, file);
+  }
+  assert.deepEqual(
+    ba2PathHashes('\\Meshes\\a.nif\\'),
+    ba2PathHashes('Meshes/a.nif'),
+    'leading and trailing separators must not change the lookup key',
+  );
+
+  // The writer must embed the same values, not merely compute them.
+  const outPath = path.join(tempDir('hash-out'), 'hashes.ba2');
+  const writer = await Ba2Writer.open(outPath, { format: 'GNRL', compression: 'none' });
+  try {
+    for (const [file] of cases) {
+      writer.addEntry(file, Buffer.from(file));
+    }
+    await writer.close();
+  } catch (error) {
+    await writer.abort();
+    throw error;
+  }
+
+  const archive = Ba2Archive.open(outPath);
+  try {
+    for (const [file, nameHash, dirHash] of cases) {
+      const entry = archive.entries.find((candidate) => candidate.path === file);
+      assert.ok(entry, file);
+      assert.equal(entry.nameHash, nameHash, `${file} nameHash`);
+      assert.equal(entry.dirHash, dirHash, `${file} dirHash`);
+    }
+  } finally {
+    archive.close();
+  }
+});
+
+test('create: writer rejects duplicate entry lookup keys', async () => {
+  const outPath = path.join(tempDir('duplicate-out'), 'dupes.ba2');
+  const writer = await Ba2Writer.open(outPath, { format: 'GNRL', compression: 'none' });
+  try {
+    writer.addEntry('Meshes/a.nif', Buffer.from('one'));
+    assert.throws(
+      () => writer.addEntry('meshes\\A.NIF', Buffer.from('two')),
+      /duplicate BA2 lookup key/,
+    );
+    writer.addEntry('dir/file.abcd1', Buffer.from('one'));
+    assert.throws(
+      () => writer.addEntry('dir/file.abcd2', Buffer.from('two')),
+      /duplicate BA2 lookup key/,
+    );
+  } finally {
+    await writer.abort();
+  }
+});
+
+test('create: legacy DDS files keep their 128-byte header out of the payload', async () => {
+  const srcDir = tempDir('legacy-dds-src');
+  const payload = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+  const header = Buffer.alloc(128);
+  header.write('DDS ', 0, 'latin1');
+  header.writeUInt32LE(124, 4);
+  header.writeUInt32LE(0x1 | 0x2 | 0x4 | 0x1000 | 0x80000, 8);
+  header.writeUInt32LE(4, 12);
+  header.writeUInt32LE(4, 16);
+  header.writeUInt32LE(payload.length, 20);
+  header.writeUInt32LE(1, 28);
+  header.writeUInt32LE(32, 76);
+  header.writeUInt32LE(0x4, 80);
+  header.write('DXT1', 84, 'latin1');
+  header.writeUInt32LE(0x1000, 108);
+  fs.writeFileSync(path.join(srcDir, 'legacy.dds'), Buffer.concat([header, payload]));
+
+  const outPath = path.join(tempDir('legacy-dds-out'), 'legacy.ba2');
+  await createArchive(outPath, srcDir, { format: 'DX10', compression: 'none' });
+  const archive = Ba2Archive.open(outPath);
+  try {
+    assert.equal(archive.entries.length, 1);
+    const entry = archive.entries[0];
+    assert.equal(entry.width, 4);
+    assert.equal(entry.height, 4);
+    assert.equal(entry.mipCount, 1);
+    assert.equal(entry.dxgiFormat, 71);
+    const rebuilt = archive.readEntry(entry);
+    assert.equal(rebuilt.length, DDS_HEADER_SIZE + payload.length);
+    assert.deepEqual(rebuilt.subarray(DDS_HEADER_SIZE), payload);
+  } finally {
+    archive.close();
+  }
+});
+
+test('create: DDS headers use pitch for uncompressed formats and linear size for BC', () => {
+  const uncompressed = buildDdsHeader({
+    path: 'rgba.dds',
+    width: 8,
+    height: 4,
+    mipCount: 1,
+    dxgiFormat: 28,
+    isCubemap: false,
+  });
+  assert.equal(uncompressed.readUInt32LE(8) & 0x8, 0x8, 'DDSD_PITCH');
+  assert.equal(uncompressed.readUInt32LE(8) & 0x80000, 0, 'not DDSD_LINEARSIZE');
+  assert.equal(uncompressed.readUInt32LE(8) & 0x20000, 0, 'single mip has no DDSD_MIPMAPCOUNT');
+  assert.equal(uncompressed.readUInt32LE(20), 8 * 4, 'row pitch');
+
+  const block = buildDdsHeader({
+    path: 'bc1.dds',
+    width: 8,
+    height: 8,
+    mipCount: 2,
+    dxgiFormat: 71,
+    isCubemap: false,
+  });
+  assert.equal(block.readUInt32LE(8) & 0x80000, 0x80000, 'DDSD_LINEARSIZE');
+  assert.equal(block.readUInt32LE(8) & 0x8, 0, 'not DDSD_PITCH');
+  assert.equal(block.readUInt32LE(8) & 0x20000, 0x20000, 'multi-mip DDSD_MIPMAPCOUNT');
+  assert.equal(block.readUInt32LE(20), 32, 'top mip linear size for BC1');
+});
+
+test('create: output inside the source tree is not archived', async () => {
+  const srcDir = tempDir('self-src');
+  const outPath = path.join(srcDir, 'out.ba2');
+  fs.writeFileSync(path.join(srcDir, 'a.txt'), 'hello');
+
+  await createArchive(outPath, srcDir, { format: 'GNRL', compression: 'none' });
+  await createArchive(outPath, srcDir, { format: 'GNRL', compression: 'none' });
+
+  const archive = Ba2Archive.open(outPath);
+  try {
+    assert.deepEqual(archive.entries.map((entry) => entry.path), ['a.txt']);
+  } finally {
+    archive.close();
+  }
+});
+
 test('create: DX10 archive from DDS files', async () => {
   const srcDir = tempDir('dx10-src');
   // Copy DDS fixture files
@@ -198,6 +341,12 @@ test('create: round-trip GNRL extract and recreate', async () => {
       const newData = recreated.readEntry(entry);
       assert.deepEqual(newData, origData, `${entry.path} data mismatch`);
     }
+    const zeroLength = original.entries.filter((entry) => entryUnpackedSize(entry) === 0);
+    assert.ok(zeroLength.length > 0, 'fixture should contain a zero-length entry');
+    assert.ok(
+      recreated.entries.every((entry) => entryUnpackedSize(entry) > 0),
+      'Archive2 skips zero-length files, and so must the writer',
+    );
   } finally {
     original.close();
     recreated.close();
@@ -233,40 +382,51 @@ test('create: CLI create command', async () => {
   }
 });
 
-test('create: auto-detect format from file extensions', async () => {
+test('create: auto-detect, mixed content and skipNonDds', async () => {
   const srcDir = tempDir('auto-src');
   const outPath = path.join(tempDir('auto-out'), 'auto.ba2');
-  
-  // Mix of DDS and non-DDS files
+
+  // Copy the DX10 fixture's textures into a loose tree.
   const originalArchive = Ba2Archive.open(dx10Path);
   try {
     for (const entry of originalArchive.entries) {
       const targetPath = path.join(srcDir, entry.path);
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      const dds = originalArchive.readEntry(entry);
-      fs.writeFileSync(targetPath, dds);
+      fs.writeFileSync(targetPath, originalArchive.readEntry(entry));
     }
   } finally {
     originalArchive.close();
   }
-  
-  // Add a non-DDS file
   fs.writeFileSync(path.join(srcDir, 'readme.txt'), 'Readme');
-  
-  // Auto-detect should create DX10 (DDS files take precedence) or GNRL for mixed?
-  // Let's test with explicit format for now
-  await createArchive(outPath, srcDir, { format: 'DX10', compression: 'zlib' });
-  
+
+  // Opting in skips it explicitly; this also gives us an existing archive to
+  // prove a later failed create cannot truncate.
+  await createArchive(outPath, srcDir, {
+    format: 'DX10',
+    compression: 'zlib',
+    skipNonDds: true,
+  });
+  const before = fs.readFileSync(outPath);
+
+  // A mixed tree must not silently drop the text file, and must leave the
+  // existing archive untouched.
+  await assert.rejects(
+    createArchive(outPath, srcDir, { format: 'DX10', compression: 'zlib' }),
+    /refusing to skip 1 non-DDS file/,
+  );
+  assert.deepEqual(fs.readFileSync(outPath), before, 'a rejected create must preserve the old archive');
+
   const created = Ba2Archive.open(outPath);
   try {
     assert.equal(created.header.kind, 'DX10');
-    // DDS files should be processed, text file ignored or error?
+    assert.ok(created.entries.length > 0);
+    assert.ok(created.entries.every((entry) => entry.path.endsWith('.dds')));
   } finally {
     created.close();
   }
 });
 
-test('create: streaming writer Ba2Writer', async () => {
+test('create: buffered Ba2Writer entries', async () => {
   const outPath = path.join(tempDir('writer-out'), 'writer.ba2');
   
   const writer = Ba2Writer.open(outPath, { format: 'GNRL', compression: 'zlib' });
@@ -330,39 +490,6 @@ test('create: Ba2Writer with DX10 from raw texture data', async () => {
     assert.equal(dds.toString('latin1', 0, 4), 'DDS ');
   } finally {
     archive.close();
-  }
-});
-
-test('create: auto-detect format from file extensions', async () => {
-  const srcDir = tempDir('auto-src');
-  const outPath = path.join(tempDir('auto-out'), 'auto.ba2');
-  
-  // Mix of DDS and non-DDS files
-  const originalArchive = Ba2Archive.open(dx10Path);
-  try {
-    for (const entry of originalArchive.entries) {
-      const targetPath = path.join(srcDir, entry.path);
-      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-      const dds = originalArchive.readEntry(entry);
-      fs.writeFileSync(targetPath, dds);
-    }
-  } finally {
-    originalArchive.close();
-  }
-  
-  // Add a non-DDS file
-  fs.writeFileSync(path.join(srcDir, 'readme.txt'), 'Readme');
-  
-  // Auto-detect should create DX10 (DDS files take precedence) or GNRL for mixed?
-  // Let's test with explicit format for now
-  await createArchive(outPath, srcDir, { format: 'DX10', compression: 'zlib' });
-  
-  const created = Ba2Archive.open(outPath);
-  try {
-    assert.equal(created.header.kind, 'DX10');
-    // DDS files should be processed, text file ignored or error?
-  } finally {
-    created.close();
   }
 });
 

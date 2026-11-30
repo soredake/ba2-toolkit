@@ -4,15 +4,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import zlib from 'node:zlib';
 import {
   Ba2Archive,
+  Ba2Writer,
   compileFilter,
   entryCompression,
   extractArchive,
   mipChainSize,
   mipLevelSize,
+  openArchiveBuffer,
 } from '../dist/index.js';
 
 const FIXTURE_DIR = path.join(import.meta.dirname, 'fixtures');
@@ -306,6 +308,47 @@ test('fixtures: flat, overwrite and dry run', async () => {
   assert.equal(walk(dry).size, 0);
 });
 
+test('fixtures: archives can be read from memory', () => {
+  const source = fs.readFileSync(dx10Path);
+  const fromBuffer = openArchiveBuffer(source);
+  const fromFile = Ba2Archive.open(dx10Path);
+  try {
+    assert.equal(fromBuffer.header.kind, 'DX10');
+    assert.equal(fromBuffer.readEntry(0).length, fromFile.readEntry(0).length);
+  } finally {
+    fromBuffer.close();
+    fromFile.close();
+  }
+
+  // The buffer adapter must reject the same truncations as the file adapter.
+  assert.throws(() => openArchiveBuffer(source.subarray(0, 100)), /record table|truncated|end of archive/);
+});
+
+test('fixtures: extraction refuses a symlinked parent directory', async () => {
+  const work = tempDir('symlink');
+  const outside = tempDir('symlink-outside');
+  const archivePath = path.join(work, 'link.ba2');
+  const writer = Ba2Writer.open(archivePath, { format: 'GNRL', compression: 'none' });
+  writer.addEntry('link/evil.txt', Buffer.from('escaped'));
+  await writer.close();
+
+  const out = path.join(work, 'out');
+  fs.mkdirSync(out);
+  try {
+    fs.symlinkSync(outside, path.join(out, 'link'), 'junction');
+  } catch (error) {
+    const code = error.code;
+    if (code === 'EPERM' || code === 'EACCES' || code === 'UNKNOWN') return;
+    throw error;
+  }
+
+  const result = await extractArchive(archivePath, { outDir: out, threads: 1 });
+  assert.equal(result.extracted, 0);
+  assert.equal(result.errors.length, 1);
+  assert.match(result.errors[0].message, /outside the output directory/);
+  assert.equal(fs.existsSync(path.join(outside, 'evil.txt')), false);
+});
+
 test('fixtures: malformed archives fail with clear errors', async () => {
   const badMagic = patchedFixture(gnrlPath, 'magic', (data) => data.write('XXXX', 0, 'latin1'));
   assert.throws(() => Ba2Archive.open(badMagic), /not a BA2 archive/);
@@ -343,6 +386,69 @@ test('fixtures: malformed archives fail with clear errors', async () => {
     assert.throws(() => badSizesArchive.readEntry(0));
   } finally {
     badSizesArchive.close();
+  }
+
+  // A declared chunk size above the shared 1 GiB cap is rejected before
+  // inflate/LZ4 starts allocating the destination buffer.
+  const tooLarge = patchedFixture(gnrlPath, 'too-large', (data) => {
+    data.writeUInt32LE(1073741825, 0x18 + 28);
+  });
+  const tooLargeArchive = Ba2Archive.open(tooLarge);
+  try {
+    assert.throws(() => tooLargeArchive.readEntry(0), /exceeds the .* byte limit/);
+  } finally {
+    tooLargeArchive.close();
+  }
+
+  // A payload whose declared size is far below its real inflated size must be
+  // stopped by maxOutputLength instead of allocating first and checking later.
+  const bomb = patchedFixture(gnrlPath, 'bomb', (data) => data.writeUInt32LE(8, 0x18 + 28));
+  const bombArchive = Ba2Archive.open(bomb);
+  try {
+    assert.throws(() => bombArchive.readEntry(0), /inflate failed/);
+  } finally {
+    bombArchive.close();
+  }
+
+  // A file that shrinks after open must fail, not spin in the read loop.
+  const shrinking = patchedFixture(gnrlPath, 'shrinking', () => {});
+  const shrinkingArchive = Ba2Archive.open(shrinking);
+  try {
+    fs.truncateSync(shrinking, 100);
+    assert.throws(() => shrinkingArchive.readEntry(0), /unexpected end of archive/);
+  } finally {
+    shrinkingArchive.close();
+  }
+
+  // A version 3 header cut off inside its 12-byte extension must be rejected.
+  const shortV3 = patchedFixture(gnrlPath, 'short-v3', (data) => {
+    data.writeUInt32LE(3, 4);
+  });
+  fs.truncateSync(shortV3, 28);
+  assert.throws(() => Ba2Archive.open(shortV3), /truncated|too small/i);
+
+  // Unknown versions have no known layout and must not be guessed.
+  const future = patchedFixture(gnrlPath, 'future', (data) => data.writeUInt32LE(99, 4));
+  assert.throws(() => Ba2Archive.open(future), /unsupported BA2 version 99/);
+});
+
+test('fixtures: hostile texture metadata is rejected', () => {
+  const zeroDims = Ba2Archive.open(dx10Path);
+  try {
+    const entry = zeroDims.entries[0];
+    entry.width = 0;
+    assert.throws(() => zeroDims.readEntry(0), /zero dimensions/);
+  } finally {
+    zeroDims.close();
+  }
+
+  const emptyChunks = Ba2Archive.open(dx10Path);
+  try {
+    const entry = emptyChunks.entries[0];
+    entry.chunks = [];
+    assert.throws(() => emptyChunks.readEntry(0), /no mip chunks/);
+  } finally {
+    emptyChunks.close();
   }
 });
 
@@ -410,6 +516,13 @@ test('fixtures: archive versions pick the right record table offset', () => {
 
 test('fixtures: archives written by Bethesda Archive2', async () => {
   const archive2 = (name) => path.join(FIXTURE_DIR, 'archive2', name);
+  const expectedHashes = {
+    'interface/panel.swf': [0x648f2412, 0xd2fdf873],
+    'materials/steel.bgsm': [0x48bd168e, 0x7d1e021b],
+    'scripts/config.txt': [0x65488edf, 0x40724840],
+    'textures/detail_n.dds': [0x29045b20, 0xc0a5667f],
+    'textures/wall_d.dds': [0xf5b4fda1, 0xc0a5667f],
+  };
 
   // General archive, version 8, zlib, no zero-length entry (Archive2 skips those).
   const general = Ba2Archive.open(archive2('general-v8.ba2'));
@@ -423,6 +536,11 @@ test('fixtures: archives written by Bethesda Archive2', async () => {
       assert.equal(entry.chunkHeaderSize, 0x10);
       const expected = manifest.gnrl.entries.find((e) => e.path === entry.path);
       assert.ok(expected, entry.path);
+      assert.deepEqual(
+        [entry.nameHash, entry.dirHash],
+        expectedHashes[entry.path.toLowerCase()],
+        `${entry.path} hashes`,
+      );
       assert.equal(sha256(general.readEntry(entry)), expected.sha256, entry.path);
     }
     // Archive2's default compression can grow a payload; it still inflates correctly.
@@ -443,6 +561,11 @@ test('fixtures: archives written by Bethesda Archive2', async () => {
     for (const entry of textures.entries) {
       const expected = manifest.dx10.entries.find((e) => e.path === entry.path);
       assert.ok(expected, entry.path);
+      assert.deepEqual(
+        [entry.nameHash, entry.dirHash],
+        expectedHashes[entry.path.toLowerCase()],
+        `${entry.path} hashes`,
+      );
       assert.equal(entry.dxgiFormat, expected.format);
       assert.equal(entry.width, expected.width);
       assert.equal(entry.height, expected.height);
@@ -511,6 +634,22 @@ test('fixtures: CLI list and extract', () => {
   );
   assert.match(output, /4 extracted/);
   assert.equal(walk(out).size, 4);
+});
+
+test('fixtures: CLI rejects invalid numeric flags', () => {
+  const cli = path.join(process.cwd(), 'dist', 'cli.js');
+  const cases = [
+    ['extract', gnrlPath, '--out', tempDir('bad-threads'), '--threads', 'abc'],
+    ['extract', gnrlPath, '--out', tempDir('zero-threads'), '--threads', '0'],
+    ['list', gnrlPath, '--limit', '1.5'],
+    ['list', gnrlPath, '--limit', '-2'],
+  ];
+  for (const args of cases) {
+    const result = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 2, `${args.join(' ')}: ${result.stderr}`);
+    assert.match(result.stderr, /^error: /);
+    assert.doesNotMatch(result.stderr, /\n\s+at /, 'a usage error must not dump a stack trace');
+  }
 });
 
 test('fixtures: Starfield v3 LZ4 archive reads end to end', () => {

@@ -45,6 +45,17 @@ export function isBlockCompressed(format: number): boolean {
   return (FORMATS[format]?.blockBytes ?? 0) > 0;
 }
 
+/** True when this module knows the exact surface size of `format`. */
+export function isKnownDxgiFormat(format: number): boolean {
+  return FORMATS[format] !== undefined;
+}
+
+/** Bytes per pixel for an uncompressed format, or `undefined` for BC/unknown formats. */
+export function dxgiBytesPerPixel(format: number): number | undefined {
+  const info = FORMATS[format];
+  return info && info.bytesPerPixel > 0 ? info.bytesPerPixel : undefined;
+}
+
 /** Size in bytes of a single mip level, honouring 4x4 block minimums. */
 export function mipLevelSize(
   format: number,

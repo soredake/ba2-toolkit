@@ -6,7 +6,12 @@
  * format verbatim. Using the DX10 extension keeps BC6H/BC7 and every other
  * modern format lossless instead of guessing an old FourCC.
  */
-import { mipLevelSize } from './dxgi.js';
+import {
+  dxgiBytesPerPixel,
+  isBlockCompressed,
+  isKnownDxgiFormat,
+  mipLevelSize,
+} from './dxgi.js';
 import type { TextureEntry } from './format.js';
 
 export const DDS_MAGIC = 0x20534444; // 'DDS '
@@ -18,6 +23,7 @@ export const DDS_TOTAL_HEADER_SIZE = 4 + DDS_HEADER_SIZE + DDS_DX10_HEADER_SIZE;
 const DDSD_CAPS = 0x1;
 const DDSD_HEIGHT = 0x2;
 const DDSD_WIDTH = 0x4;
+const DDSD_PITCH = 0x8;
 const DDSD_PIXELFORMAT = 0x1000;
 const DDSD_MIPMAPCOUNT = 0x20000;
 const DDSD_LINEARSIZE = 0x80000;
@@ -44,19 +50,23 @@ export function buildDdsHeader(entry: TextureEntry): Buffer {
 
   buffer.writeUInt32LE(DDS_MAGIC, 0);
   buffer.writeUInt32LE(DDS_HEADER_SIZE, 4);
-  buffer.writeUInt32LE(
-    DDSD_CAPS |
-      DDSD_HEIGHT |
-      DDSD_WIDTH |
-      DDSD_PIXELFORMAT |
-      DDSD_MIPMAPCOUNT |
-      DDSD_LINEARSIZE,
-    8,
-  );
+  let flags = DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT;
+  if (hasMips) flags |= DDSD_MIPMAPCOUNT;
+
+  // dwPitchOrLinearSize means a row pitch for uncompressed formats and the
+  // whole top mip for block-compressed ones. Unknown formats leave it at zero.
+  let pitchOrLinearSize = 0;
+  if (isBlockCompressed(entry.dxgiFormat)) {
+    flags |= DDSD_LINEARSIZE;
+    pitchOrLinearSize = mipLevelSize(entry.dxgiFormat, entry.width, entry.height);
+  } else if (isKnownDxgiFormat(entry.dxgiFormat)) {
+    flags |= DDSD_PITCH;
+    pitchOrLinearSize = Math.max(1, entry.width) * (dxgiBytesPerPixel(entry.dxgiFormat) ?? 4);
+  }
+  buffer.writeUInt32LE(flags, 8);
   buffer.writeUInt32LE(entry.height, 12);
   buffer.writeUInt32LE(entry.width, 16);
-  // dwPitchOrLinearSize: size of the top mip level of one face.
-  buffer.writeUInt32LE(mipLevelSize(entry.dxgiFormat, entry.width, entry.height), 20);
+  buffer.writeUInt32LE(pitchOrLinearSize, 20);
   buffer.writeUInt32LE(0, 24); // dwDepth
   buffer.writeUInt32LE(mipCount, 28);
   // dwReserved1[11] stays zero.

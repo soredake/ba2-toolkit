@@ -5,7 +5,12 @@
 import { availableParallelism } from 'node:os';
 import { Worker } from 'node:worker_threads';
 import { Ba2Archive } from './reader.js';
-import { extractEntries, type EntryExtractionStats } from './extract-entries.js';
+import {
+  extractEntries,
+  targetPath,
+  type EntryExtractionOptions,
+  type EntryExtractionStats,
+} from './extract-entries.js';
 import type { Ba2Entry } from './format.js';
 
 export interface ExtractOptions {
@@ -52,28 +57,45 @@ export async function extractArchive(
   options: ExtractOptions,
 ): Promise<ExtractResult> {
   const started = Date.now();
-  const archive = Ba2Archive.open(archivePath);
-  let indices: number[];
-  let total: number;
-  try {
-    const matches = compileFilter(options.filter);
-    indices = archive.entries.filter(matches).map((entry) => entry.index);
-    total = archive.entries.length;
-  } finally {
-    archive.close();
+  const requestedThreads = options.threads ?? Math.min(availableParallelism(), 8);
+  if (!Number.isInteger(requestedThreads) || requestedThreads < 1) {
+    throw new Error(`threads must be a positive integer, got ${String(options.threads)}`);
   }
-
-  const threads = Math.min(
-    Math.max(1, options.threads ?? Math.min(availableParallelism(), 8)),
-    Math.max(1, indices.length),
-  );
-  const entryOptions = {
+  const entryOptions: EntryExtractionOptions = {
     outDir: options.outDir,
     flat: options.flat ?? false,
     overwrite: options.overwrite ?? false,
     failFast: options.failFast ?? false,
   };
 
+  const archive = Ba2Archive.open(archivePath);
+  let indices: number[];
+  let total: number;
+  try {
+    const matches = compileFilter(options.filter);
+    const selected = archive.entries.filter(matches);
+    indices = selected.map((entry) => entry.index);
+    total = archive.entries.length;
+    if (!options.dryRun) assertUniqueTargets(selected, entryOptions);
+  } finally {
+    archive.close();
+  }
+
+  if (indices.length === 0) {
+    return {
+      extracted: 0,
+      skipped: 0,
+      bytes: 0,
+      errors: [],
+      archive: archivePath,
+      total,
+      selected: 0,
+      threads: 0,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  const threads = Math.min(requestedThreads, indices.length);
   let stats: EntryExtractionStats;
   if (options.dryRun) {
     stats = dryRun(archivePath, indices, options.onProgress);
@@ -98,6 +120,23 @@ export async function extractArchive(
     threads: options.dryRun ? 0 : threads,
     durationMs: Date.now() - started,
   };
+}
+
+/**
+ * Two entries that map to the same output path would race or silently
+ * overwrite each other (`--flat`, or names differing only by case on Windows).
+ */
+function assertUniqueTargets(entries: Ba2Entry[], options: EntryExtractionOptions): void {
+  const seen = new Map<string, string>();
+  for (const entry of entries) {
+    const target = targetPath(entry, options);
+    const key = process.platform === 'win32' ? target.toLowerCase() : target;
+    const previous = seen.get(key);
+    if (previous !== undefined) {
+      throw new Error(`${entry.path} and ${previous} both extract to ${target}`);
+    }
+    seen.set(key, entry.path);
+  }
 }
 
 function dryRun(
@@ -131,7 +170,7 @@ function dryRun(
 async function runPool(
   archivePath: string,
   indices: number[],
-  entryOptions: ExtractOptions & { outDir: string },
+  entryOptions: EntryExtractionOptions,
   threads: number,
   onProgress: ExtractOptions['onProgress'],
 ): Promise<EntryExtractionStats> {
@@ -140,56 +179,73 @@ async function runPool(
   indices.forEach((index, position) => buckets[position % threads]!.push(index));
 
   const totals: EntryExtractionStats = { extracted: 0, skipped: 0, bytes: 0, errors: [] };
+  const workers: Worker[] = [];
   let done = 0;
 
-  await Promise.all(
-    buckets.map(
-      (bucket, workerIndex) =>
-        new Promise<void>((resolve, reject) => {
-          const worker = new Worker(new URL('./worker.js', import.meta.url), {
-            workerData: {
-              archivePath,
-              indices: bucket,
-              options: {
-                outDir: entryOptions.outDir,
-                flat: entryOptions.flat ?? false,
-                overwrite: entryOptions.overwrite ?? false,
-                failFast: entryOptions.failFast ?? false,
+  try {
+    await Promise.all(
+      buckets.map(
+        (bucket, workerIndex) =>
+          new Promise<void>((resolve, reject) => {
+            const worker = new Worker(new URL('./worker.js', import.meta.url), {
+              workerData: {
+                archivePath,
+                indices: bucket,
+                options: entryOptions,
               },
-            },
-          });
-          let settled = false;
-          worker.on('message', (message: { type: string; done?: number; bytes?: number; stats?: EntryExtractionStats; message?: string }) => {
-            if (message.type === 'progress') {
-              onProgress?.({
-                done: Math.min(indices.length, done + (message.done ?? 0)),
-                total: indices.length,
-                bytes: totals.bytes + (message.bytes ?? 0),
-              });
-            } else if (message.type === 'done' && message.stats) {
-              totals.extracted += message.stats.extracted;
-              totals.skipped += message.stats.skipped;
-              totals.bytes += message.stats.bytes;
-              totals.errors.push(...message.stats.errors);
-              done += bucket.length;
-              settled = true;
-              resolve();
-            } else if (message.type === 'failed') {
-              settled = true;
-              reject(new Error(`worker ${workerIndex}: ${message.message}`));
-            }
-          });
-          worker.on('error', (error) => {
-            if (!settled) reject(error);
-          });
-          worker.on('exit', (code) => {
-            if (!settled) {
-              reject(new Error(`worker ${workerIndex} exited with code ${code}`));
-            }
-          });
-        }),
-    ),
-  );
+            });
+            workers.push(worker);
+            let settled = false;
+            worker.on(
+              'message',
+              (message: {
+                type: string;
+                done?: number;
+                bytes?: number;
+                stats?: EntryExtractionStats;
+                message?: string;
+              }) => {
+                if (message.type === 'progress') {
+                  onProgress?.({
+                    done: Math.min(indices.length, done + (message.done ?? 0)),
+                    total: indices.length,
+                    bytes: totals.bytes + (message.bytes ?? 0),
+                  });
+                } else if (message.type === 'done' && message.stats) {
+                  totals.extracted += message.stats.extracted;
+                  totals.skipped += message.stats.skipped;
+                  totals.bytes += message.stats.bytes;
+                  totals.errors.push(...message.stats.errors);
+                  done += bucket.length;
+                  settled = true;
+                  resolve();
+                } else if (message.type === 'failed') {
+                  settled = true;
+                  reject(new Error(`worker ${workerIndex}: ${message.message}`));
+                }
+              },
+            );
+            worker.on('error', (error) => {
+              if (!settled) {
+                settled = true;
+                reject(error);
+              }
+            });
+            worker.on('exit', (code) => {
+              if (!settled) {
+                settled = true;
+                reject(new Error(`worker ${workerIndex} exited with code ${code}`));
+              }
+            });
+          }),
+      ),
+    );
+  } catch (error) {
+    // A rejected worker leaves its siblings running; stop them before the
+    // caller sees the error.
+    for (const worker of workers) void worker.terminate().catch(() => {});
+    throw error;
+  }
 
   return totals;
 }

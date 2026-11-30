@@ -20,7 +20,9 @@
  * The output is deterministic: running this script twice produces identical
  * bytes, so `test/fixtures/*.ba2` can be committed.
  *
- * Record hashes are arbitrary placeholders; the reader never uses them.
+ * Record hashes are the real Bethesda hashes (CRC32 table over the
+ * lowercased file stem and directory), so the fixtures are valid input for a
+ * game-style hash lookup and for the writer's regression tests.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -71,13 +73,45 @@ function mipChainSize(format, width, height, mipCount) {
   return total;
 }
 
-/** Cheap deterministic hash used only to fill the record hash fields. */
-function fnv1a(text) {
-  let hash = 0x811c9dc5;
-  for (const byte of Buffer.from(text, 'utf8')) {
-    hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < 256; index++) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit++) {
+      value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+    }
+    table[index] = value >>> 0;
   }
-  return hash;
+  return table;
+})();
+
+/** Bethesda BA2 hash, identical to `src/ba2/hash.ts`. */
+function ba2Hash(text) {
+  let hash = 0;
+  for (const raw of Buffer.from(text, 'utf8')) {
+    if (raw > 0x7f) continue;
+    let byte = raw;
+    if (byte >= 0x41 && byte <= 0x5a) byte += 0x20;
+    if (byte === 0x2f) byte = 0x5c;
+    hash = ((hash >>> 8) ^ CRC32_TABLE[(hash ^ byte) & 0xff]) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function ba2PathHashes(entryPath) {
+  const normalized = entryPath.replace(/\\/g, '/');
+  const slash = normalized.lastIndexOf('/');
+  const base = slash < 0 ? normalized : normalized.slice(slash + 1);
+  const directory = slash < 0 ? '' : normalized.slice(0, slash);
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  return { nameHash: ba2Hash(stem), dirHash: ba2Hash(directory) };
+}
+
+function writePathHashes(file, base, entryPath) {
+  const hashes = ba2PathHashes(entryPath);
+  file.writeUInt32LE(hashes.nameHash, base);
+  file.writeUInt32LE(hashes.dirHash, base + 8);
 }
 
 /** Smooth, highly compressible byte pattern (texture-like). */
@@ -138,9 +172,8 @@ function buildGnrl(entries) {
   let payloadOffset = HEADER_SIZE + GNRL_RECORD_SIZE * records.length;
   records.forEach((record, index) => {
     const base = HEADER_SIZE + index * GNRL_RECORD_SIZE;
-    file.writeUInt32LE(fnv1a(record.entry.path), base);
+    writePathHashes(file, base, record.entry.path);
     writeExtension(file, base + 4, record.entry.path);
-    file.writeUInt32LE(fnv1a(path.posix.dirname(record.entry.path)), base + 8);
     file.writeUInt8(0, base + 12); // data file index
     file.writeUInt8(1, base + 13); // chunk count
     file.writeUInt16LE(0x10, base + 14); // chunk header size
@@ -223,9 +256,8 @@ function buildDx10(entries) {
   let payloadOffset = HEADER_SIZE + recordBytes;
   records.forEach((record) => {
     const base = recordOffset;
-    file.writeUInt32LE(fnv1a(record.entry.path), base);
+    writePathHashes(file, base, record.entry.path);
     writeExtension(file, base + 4, record.entry.path);
-    file.writeUInt32LE(fnv1a(path.posix.dirname(record.entry.path)), base + 8);
     file.writeUInt8(0, base + 12); // unknown, zero in shipping archives
     file.writeUInt8(record.chunks.length, base + 13);
     file.writeUInt16LE(DX10_CHUNK_SIZE, base + 14);
@@ -397,9 +429,8 @@ function encodeRawDeflate(data) {
   ];
   rawEntries.forEach((entry, index) => {
     const base = HEADER_V3_SIZE + index * GNRL_RECORD_SIZE;
-    file.writeUInt32LE(fnv1a(entry.path), base);
+    writePathHashes(file, base, entry.path);
     writeExtension(file, base + 4, entry.path);
-    file.writeUInt32LE(fnv1a(path.posix.dirname(entry.path)), base + 8);
     file.writeUInt8(0, base + 12);
     file.writeUInt8(1, base + 13);
     file.writeUInt16LE(0x10, base + 14);
@@ -464,9 +495,8 @@ function encodeRawDeflate(data) {
   writeU64(file, 16, nameTableOffset);
 
   const base = HEADER_SIZE;
-  file.writeUInt32LE(fnv1a('data.bin'), base);
+  writePathHashes(file, base, 'data.bin');
   writeExtension(file, base + 4, 'data.bin');
-  file.writeUInt32LE(fnv1a(''), base + 8);
   file.writeUInt8(0, base + 12);
   file.writeUInt8(1, base + 13);
   file.writeUInt16LE(0x10, base + 14);

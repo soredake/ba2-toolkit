@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Ba2Archive, createArchive, extractArchive } from '../dist/index.js';
+import { Ba2Archive, createArchive, entryUnpackedSize, extractArchive, TILE_MODE_PC } from '../dist/index.js';
 
 const source = process.argv[2];
 const argument = (flag, fallback) => {
@@ -39,6 +39,7 @@ console.log(
 );
 
 await createArchive(rebuiltPath, extractDir, {
+  format: summary.header.kind,
   compression,
   version: version === undefined ? undefined : Number(version),
 });
@@ -49,18 +50,56 @@ const rebuilt = Ba2Archive.open(rebuiltPath);
 const mismatches = [];
 let compared = 0;
 let bytes = 0;
+
+// The writer skips zero-length files and cannot re-create Xbox-tiled textures,
+// so those are the only entries the rebuilt archive is allowed to omit.
+const expected = new Map();
+for (const entry of original.entries) {
+  if (entryUnpackedSize(entry) === 0) continue;
+  if (entry.kind === 'DX10' && entry.tileMode !== TILE_MODE_PC) continue;
+  expected.set(entry.path, entry);
+}
+if (expected.size !== original.entries.length) {
+  console.log(`  comparing ${expected.size} of ${original.entries.length} entries (empty/tiled entries are not written)`);
+}
+
 for (const entry of rebuilt.entries) {
+  const sourceEntry = expected.get(entry.path);
+  if (!sourceEntry) {
+    mismatches.push(`${entry.path}: entry was not present in the source archive`);
+    continue;
+  }
   const diskPath = path.join(extractDir, entry.path);
   if (!fs.existsSync(diskPath)) {
     mismatches.push(`${entry.path}: missing on disk`);
     continue;
   }
   const fromDisk = fs.readFileSync(diskPath);
+  const fromOriginal = original.readEntry(sourceEntry);
   const fromArchive = rebuilt.readEntry(entry);
   compared++;
   bytes += fromArchive.length;
+  if (!fromDisk.equals(fromOriginal)) {
+    mismatches.push(`${entry.path}: extracted ${fromDisk.length} bytes but source has ${fromOriginal.length}`);
+  }
   if (!fromDisk.equals(fromArchive)) {
     mismatches.push(`${entry.path}: ${fromDisk.length} vs ${fromArchive.length} bytes differ`);
+  }
+  if (
+    entry.nameHash !== sourceEntry.nameHash ||
+    entry.dirHash !== sourceEntry.dirHash ||
+    entry.extension !== sourceEntry.extension
+  ) {
+    mismatches.push(
+      `${entry.path}: metadata differs (name ${entry.nameHash.toString(16)} vs ${sourceEntry.nameHash.toString(16)}, ` +
+        `dir ${entry.dirHash.toString(16)} vs ${sourceEntry.dirHash.toString(16)}, ext ${entry.extension} vs ${sourceEntry.extension})`,
+    );
+  }
+}
+
+for (const entryPath of expected.keys()) {
+  if (!rebuilt.entries.some((entry) => entry.path === entryPath)) {
+    mismatches.push(`${entryPath}: missing from the rebuilt archive`);
   }
 }
 rebuilt.close();

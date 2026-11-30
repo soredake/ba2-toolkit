@@ -29,6 +29,7 @@ Create options:
       --version <n>    Archive version: 1, 2, 3, 7 or 8 (default 8).
       --max-chunks <n> Maximum texture chunks (default 4, like Archive2).
       --chunk-size <n> Mip size that starts its own chunk (default 512).
+      --skip-non-dds   In DX10 mode, skip non-DDS files instead of failing.
       --nostrings      Omit the name table (paths become unnamed/NN.ext).
 
 Extract options:
@@ -56,6 +57,8 @@ Examples:
   ba2 create starfield.ba2 ./assets --version 3 --compression lz4
 `;
 
+const VERSION = readVersion();
+
 function formatBytes(bytes: number): string {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   let value = bytes;
@@ -69,14 +72,23 @@ function formatBytes(bytes: number): string {
 
 function fail(message: string): never {
   process.stderr.write(`${message}\n`);
-  process.exit(1);
+  process.exit(2);
 }
 
 function archiveName(file: string): string {
   return path.basename(file).replace(/\.ba2$/i, '');
 }
 
-function main(): void {
+/** Parses a strictly positive integer flag, rejecting NaN and fractions. */
+function positiveInt(flag: string, raw: string): number {
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    fail(`error: ${flag} needs a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const command = argv[0];
   if (!command || command === '-h' || command === '--help') {
@@ -84,32 +96,39 @@ function main(): void {
     return;
   }
   if (command === '-v' || command === '--version') {
-    process.stdout.write(`${version()}\n`);
+    process.stdout.write(`${VERSION}\n`);
     return;
   }
 
-  const { values, positionals } = parseArgs({
-    args: argv.slice(1),
-    allowPositionals: true,
-    options: {
-      out: { type: 'string', short: 'o' },
-      filter: { type: 'string' },
-      threads: { type: 'string' },
-      flat: { type: 'boolean' },
-      force: { type: 'boolean' },
-      'dry-run': { type: 'boolean' },
-      json: { type: 'boolean' },
-      limit: { type: 'string' },
-      // create options
-      format: { type: 'string' },
-      compression: { type: 'string' },
-      version: { type: 'string' },
-      nostrings: { type: 'boolean' },
-      'max-chunks': { type: 'string' },
-      'chunk-size': { type: 'string' },
-      help: { type: 'boolean', short: 'h' },
-    },
-  });
+  const { values, positionals } = (() => {
+    try {
+      return parseArgs({
+        args: argv.slice(1),
+        allowPositionals: true,
+        options: {
+          out: { type: 'string', short: 'o' },
+          filter: { type: 'string' },
+          threads: { type: 'string' },
+          flat: { type: 'boolean' },
+          force: { type: 'boolean' },
+          'dry-run': { type: 'boolean' },
+          json: { type: 'boolean' },
+          limit: { type: 'string' },
+          // create options
+          format: { type: 'string' },
+          compression: { type: 'string' },
+          version: { type: 'string' },
+          nostrings: { type: 'boolean' },
+          'skip-non-dds': { type: 'boolean' },
+          'max-chunks': { type: 'string' },
+          'chunk-size': { type: 'string' },
+          help: { type: 'boolean', short: 'h' },
+        },
+      });
+    } catch (error) {
+      fail(`error: ${(error as Error).message}`);
+    }
+  })();
 
   if (values.help) {
     process.stdout.write(HELP);
@@ -132,21 +151,31 @@ function main(): void {
     if (format !== undefined && format !== 'GNRL' && format !== 'DX10') {
       fail(`error: unknown --format ${JSON.stringify(format)} (GNRL or DX10)`);
     }
-    // LZ4 needs Starfield v3; pick it automatically unless told otherwise.
-    const requestedVersion = values.version !== undefined ? Number(values.version) : undefined;
-    void createArchive(output, source, {
+    const requestedVersion = values.version !== undefined
+      ? positiveInt('--version', values.version)
+      : undefined;
+    if (requestedVersion !== undefined && ![1, 2, 3, 7, 8].includes(requestedVersion)) {
+      fail(`error: unsupported --version ${requestedVersion} (1, 2, 3, 7 or 8)`);
+    }
+    const version = requestedVersion ?? (compression === 'lz4' ? 3 : undefined);
+    if (compression === 'lz4' && version !== 3) {
+      fail('error: --compression lz4 requires --version 3 (Starfield)');
+    }
+    await createArchive(output, source, {
       format,
       compression,
-      version: requestedVersion ?? (compression === 'lz4' ? 3 : undefined),
-      maxChunks: values['max-chunks'] !== undefined ? Number(values['max-chunks']) : undefined,
-      singleMipChunkSize: values['chunk-size'] !== undefined ? Number(values['chunk-size']) : undefined,
+      version,
+      maxChunks: values['max-chunks'] !== undefined
+        ? positiveInt('--max-chunks', values['max-chunks'])
+        : undefined,
+      singleMipChunkSize: values['chunk-size'] !== undefined
+        ? positiveInt('--chunk-size', values['chunk-size'])
+        : undefined,
       noStrings: Boolean(values.nostrings),
-    }).then(() => {
-      const size = fs.statSync(output).size;
-      process.stdout.write(`created ${output} (${formatBytes(size)})\n`);
-    }, (error: unknown) => {
-      fail(`error: ${(error as Error).message}`);
+      skipNonDds: Boolean(values['skip-non-dds']),
     });
+    const size = fs.statSync(output).size;
+    process.stdout.write(`created ${output} (${formatBytes(size)})\n`);
     return;
   }
 
@@ -161,14 +190,14 @@ function main(): void {
       list(archives, {
         filter: values.filter,
         json: Boolean(values.json),
-        limit: values.limit ? Number(values.limit) : undefined,
+        limit: values.limit !== undefined ? positiveInt('--limit', values.limit) : undefined,
       });
       return;
     case 'extract':
-      void extract(archives, {
+      await extract(archives, {
         out: values.out,
         filter: values.filter,
-        threads: values.threads ? Number(values.threads) : undefined,
+        threads: values.threads !== undefined ? positiveInt('--threads', values.threads) : undefined,
         flat: Boolean(values.flat),
         force: Boolean(values.force),
         dryRun: Boolean(values['dry-run']),
@@ -179,8 +208,15 @@ function main(): void {
   }
 }
 
-function version(): string {
-  return '0.1.0';
+function readVersion(): string {
+  try {
+    const data = JSON.parse(
+      fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ) as { version?: unknown };
+    return typeof data.version === 'string' ? data.version : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
 }
 
 function info(archives: string[], json: boolean): void {
@@ -348,7 +384,10 @@ async function extract(
       `total: ${totals.extracted} extracted, ${totals.skipped} skipped, ${formatBytes(totals.bytes)}\n`,
     );
   }
-  if (totals.errors > 0) process.exit(1);
+  if (totals.errors > 0) process.exitCode = 1;
 }
 
-main();
+void main().catch((error: unknown) => {
+  process.stderr.write(`error: ${(error as Error).message}\n`);
+  process.exitCode = 1;
+});
